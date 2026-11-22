@@ -89,7 +89,7 @@ func (mc *MessageConverter) ToMatrix(
 	intent bridgev2.MatrixAPI,
 	messageID networkid.MessageID,
 	msg *table.WrappedMessage,
-) *bridgev2.ConvertedMessage {
+) (*bridgev2.ConvertedMessage, error) {
 	ctx = context.WithValue(ctx, mediadl.ContextKeyFBClient, client)
 	ctx = context.WithValue(ctx, mediadl.ContextKeyIntent, intent)
 	ctx = context.WithValue(ctx, mediadl.ContextKeyUserLogin, userLogin)
@@ -99,7 +99,10 @@ func (mc *MessageConverter) ToMatrix(
 		Parts: make([]*bridgev2.ConvertedMessagePart, 0),
 	}
 	if msg.IsUnsent {
-		return cm
+		return cm, nil
+	}
+	if msg.PollID != 0 {
+		return mc.convertPoll(ctx, portal, msg)
 	}
 	// Display the thumbs-up sticker as a simple emoji message,
 	// which is the same way that it is displayed for encrypted
@@ -154,7 +157,6 @@ func (mc *MessageConverter) ToMatrix(
 			urlPreviews = append(urlPreviews, xmaAtt)
 			continue
 		} else if xmaAtt.CTA != nil && strings.HasPrefix(xmaAtt.CTA.Type_, "xma_poll_") {
-			// Skip poll metadata entirely for now
 			continue
 		}
 		cm.Parts = append(cm.Parts, mc.xmaAttachmentToMatrix(ctx, xmaAtt)...)
@@ -300,7 +302,7 @@ func (mc *MessageConverter) ToMatrix(
 		// exactly one item in the slice and it is the media part ID.
 		cm.Parts[0].ID = importantPartIDs[0]
 	}
-	return cm
+	return cm, nil
 }
 
 func errorToNotice(err error, attachmentContainerType string) *bridgev2.ConvertedMessagePart {
@@ -516,6 +518,9 @@ func (mc *MessageConverter) xmaAttachmentToMatrix(ctx context.Context, att *tabl
 	if att.CTA != nil && att.CTA.Type_ == "xma_live_location_sharing" {
 		return []*bridgev2.ConvertedMessagePart{mc.xmaLocationToMatrix(ctx, att)}
 	}
+	if isXMACallLog(att) {
+		return []*bridgev2.ConvertedMessagePart{xmaCallLogToMatrix(att)}
+	}
 	url := att.PlayableUrl
 	mime := att.PlayableUrlMimeType
 	expiresAt := att.PlayableUrlExpirationTimestampMs
@@ -700,4 +705,39 @@ func (mc *MessageConverter) reuploadAttachment(
 		DirectMedia:    mc.DirectMedia,
 		MaxFileSize:    mc.MaxFileSize,
 	})
+}
+
+func xmaCallLogToMatrix(att *table.WrappedXMA) *bridgev2.ConvertedMessagePart {
+	return CallLogToMatrix(att.TitleText, strings.Contains(att.CTA.Type_, "video"), strings.Contains(att.CTA.Type_, "_missed_"))
+}
+
+func CallLogToMatrix(body string, video, missed bool) *bridgev2.ConvertedMessagePart {
+	callType := event.BeeperActionMessageCallTypeVoice
+	if video {
+		callType = event.BeeperActionMessageCallTypeVideo
+	}
+	if body == "" {
+		body = "Audio call"
+		if video {
+			body = "Video call"
+		}
+		if missed {
+			body = "Missed " + strings.ToLower(body)
+		}
+	}
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType: event.MsgText,
+			Body:    body,
+			BeeperActionMessage: &event.BeeperActionMessage{
+				Type:     event.BeeperActionMessageCall,
+				CallType: callType,
+			},
+		},
+	}
+}
+
+func isXMACallLog(att *table.WrappedXMA) bool {
+	return att.CTA != nil && strings.HasPrefix(att.CTA.Type_, "xma_rtc_")
 }
