@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/coder/websocket"
@@ -36,6 +37,7 @@ const (
 	MetaRedirectedToLoginPage status.BridgeStateErrorCode = "meta-redirected-to-login"
 	MetaNotLoggedIn           status.BridgeStateErrorCode = "meta-not-logged-in"
 	MetaConnectError          status.BridgeStateErrorCode = "meta-connect-error"
+	MetaInboxLoadFailed       status.BridgeStateErrorCode = "meta-inbox-load-failed"
 	MetaGraphQLError          status.BridgeStateErrorCode = "meta-graphql-error"
 	MetaTransientDisconnect   status.BridgeStateErrorCode = "meta-transient-disconnect"
 	FBChallengeRequired       status.BridgeStateErrorCode = "fb-challenge-required"
@@ -43,6 +45,7 @@ const (
 	FBConsentRequired         status.BridgeStateErrorCode = "fb-consent-required"
 	FBCheckpointRequired      status.BridgeStateErrorCode = "fb-checkpoint-required"
 	MetaProxyUpdateFail       status.BridgeStateErrorCode = "meta-proxy-update-fail"
+	MetaNoNativeSession       status.BridgeStateErrorCode = "meta-no-native-session"
 	IGNotSupported            status.BridgeStateErrorCode = "meta-ig-not-supported"
 )
 
@@ -61,8 +64,10 @@ func init() {
 		FBConsentRequired:         "Consent required, please check the Facebook website to continue",
 		FBCheckpointRequired:      "Checkpoint required, please check the Facebook website to continue",
 		MetaConnectError:          "Unknown connection error",
+		MetaInboxLoadFailed:       "Facebook keeps failing to load your messages",
 		MetaPermanentError:        "Unknown permanent connection error",
 		MetaProxyUpdateFail:       "Failed to update proxy",
+		MetaNoNativeSession:       "Please log in to Facebook again to update your connection",
 		IGNotSupported:            "This bridge no longer supports Instagram",
 	})
 }
@@ -81,6 +86,8 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 		log.Debug().Msg("Initial connect to Meta socket completed")
 		m.permanentErrored.Store(false)
 		m.connectWaiter.Set()
+		m.requestedThreads.Clear()
+		m.retryPendingPolls(ctx)
 		m.firstE2EEConnectDone = true
 		go m.tryConnectE2EE(false)
 		m.metaState = status.BridgeState{StateEvent: status.StateConnected}
@@ -118,6 +125,8 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 		}
 		log.Debug().Msg("Reconnected to Meta socket")
 		m.connectWaiter.Set()
+		m.requestedThreads.Clear()
+		m.retryPendingPolls(ctx)
 		if m.metaState.StateEvent != status.StateBadCredentials {
 			m.metaState = status.BridgeState{StateEvent: status.StateConnected}
 			m.sendBridgeState(m.metaState)
@@ -418,6 +427,12 @@ func (m *MetaClient) parseTable(ctx context.Context, tbl *table.LSTable) (innerQ
 	collectPortalEvents(params, tbl.LSUpdateThreadMuteSetting, m.handleUpdateMuteSetting, &innerQueue)
 	collectPortalEvents(params, tbl.LSMoveThreadToE2EECutoverFolder, m.handleMoveThreadToE2EE, &innerQueue)
 	upsert, insert := tbl.WrapMessages()
+	insert = slices.DeleteFunc(insert, m.handlePendingPoll)
+	for _, data := range tbl.WrapPollData() {
+		if evt := m.wrapPollSnapshot(data); evt != nil {
+			innerQueue = append(innerQueue, evt)
+		}
+	}
 	collectPortalEvents(params, maps.Values(upsert), m.handleUpsertMessages, &innerQueue)
 	collectPortalEvents(params, tbl.LSUpdateExistingMessageRange, m.handleUpdateExistingMessageRange, &innerQueue)
 
