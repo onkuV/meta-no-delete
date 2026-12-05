@@ -38,6 +38,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/metaid"
+	"go.mau.fi/mautrix-meta/pkg/msgconv/igconv"
 )
 
 const (
@@ -84,10 +85,10 @@ func init() {
 }
 
 func (ic *IGClient) doWaitMailboxProcessed(ctx context.Context) error {
-	if !ic.mailboxProcessed.Load() {
+	if waitChan := ic.waitMailboxProcessed.Load(); waitChan != nil {
 		zerolog.Ctx(ctx).Warn().Msg("Blocking new event handling until mailbox is processed")
 		select {
-		case <-ic.waitMailboxProcessed:
+		case <-*waitChan:
 			zerolog.Ctx(ctx).Warn().Msg("Mailbox processed, unblocking new event handling")
 		case <-ctx.Done():
 			return ctx.Err()
@@ -118,16 +119,23 @@ func (ic *IGClient) handleIGEvent(ctx context.Context, rawEvt slidetypes.ClientE
 		} else {
 			ic.catchingUpTo = evt.LatestSeqID
 		}
-		if !ic.LoginMeta.BackfillCompleted && !ic.Main.Bridge.Background && ic.Main.Config.ThreadBackfill.Enabled() {
-			go ic.doChatBackfill(ctx, ic.LoginMeta.ThreadBackfillCursor, time.Time{})
+		if !ic.Main.Bridge.Background && ic.Main.Config.ThreadBackfill.Enabled() {
+			go func() {
+				if ic.doWaitMailboxProcessed(ctx) == nil {
+					ic.doChatBackfill(ctx, "", time.Time{})
+				}
+			}()
 		}
 		return nil
 	case *slidetypes.Disconnected:
 		stateEvt := status.StateTransientDisconnect
 		errCode := DGWConnectionError
 		var retErr error
-		if dgw.IsUnauthorized(evt.Error) || errors.Is(evt.Error, instameow.ErrUserIDMissing) {
-			// TODO do full reconnect instead of this?
+		if dgw.IsUnauthorized(evt.Error) && ic.canReconnect() {
+			ic.UserLogin.Log.Debug().Err(evt.Error).Msg("Doing full reconnect after connection was unauthorized")
+			retErr = fmt.Errorf("connection unauthorized; doing full reconnect")
+			go ic.FullReconnect(false, true)
+		} else if dgw.IsUnauthorized(evt.Error) || errors.Is(evt.Error, instameow.ErrUserIDMissing) {
 			stateEvt = status.StateBadCredentials
 			errCode = DGWConnectionUnauthorized
 			if errors.Is(evt.Error, instameow.ErrUserIDMissing) {
@@ -508,7 +516,7 @@ func (ic *IGClient) handleReaction(ctx context.Context, portalKey networkid.Port
 	if err != nil {
 		return bridgev2.EventHandlingResultFailed.WithError(fmt.Errorf("failed to store reaction mapping in db: %w", err))
 	}
-	return ic.UserLogin.QueueRemoteEvent(&simplevent.Reaction{
+	reaction := &simplevent.Reaction{
 		EventMeta: simplevent.EventMeta{
 			Type:        bridgev2.RemoteEventReaction,
 			PortalKey:   portalKey,
@@ -518,7 +526,41 @@ func (ic *IGClient) handleReaction(ctx context.Context, portalKey networkid.Port
 		},
 		TargetMessage: metaid.MakeFBMessageID(evt.MessageID),
 		Emoji:         evt.Reaction.Reaction,
-	})
+	}
+	targetPart, err := ic.getReactionTargetPart(ctx, portalKey, reaction.TargetMessage, reaction.Sender.Sender)
+	if err != nil {
+		return bridgev2.EventHandlingResultFailed.WithError(fmt.Errorf("failed to get reaction target part from db: %w", err))
+	} else if targetPart != nil {
+		return ic.UserLogin.QueueRemoteEvent(&partReaction{Reaction: reaction, TargetPart: *targetPart})
+	}
+	return ic.UserLogin.QueueRemoteEvent(reaction)
+}
+
+func (ic *IGClient) getReactionTargetPart(ctx context.Context, portalKey networkid.PortalKey, messageID networkid.MessageID, sender networkid.UserID) (*networkid.PartID, error) {
+	existing, err := ic.Main.Bridge.DB.Reaction.GetByIDWithoutMessagePart(ctx, portalKey.Receiver, messageID, sender, "")
+	if err != nil {
+		return nil, err
+	} else if existing != nil {
+		return &existing.MessagePartID, nil
+	}
+	textPart, err := ic.Main.Bridge.DB.Message.GetPartByID(ctx, portalKey.Receiver, messageID, igconv.XMATextBodyPartID)
+	if err != nil {
+		return nil, err
+	} else if textPart != nil {
+		return &textPart.PartID, nil
+	}
+	return nil, nil
+}
+
+type partReaction struct {
+	*simplevent.Reaction
+	TargetPart networkid.PartID
+}
+
+var _ bridgev2.RemoteEventWithTargetPart = (*partReaction)(nil)
+
+func (evt *partReaction) GetTargetMessagePart() networkid.PartID {
+	return evt.TargetPart
 }
 
 func (ic *IGClient) handleReactionDelete(ctx context.Context, portalKey networkid.PortalKey, evt *slidetypes.DeleteReactionEvent) bridgev2.EventHandlingResult {

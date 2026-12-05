@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"image"
 	"maps"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -95,8 +96,8 @@ func (comp *BloksTreeComponent) FindDescendant(pred func(*BloksTreeComponent) bo
 	if pred(comp) {
 		return comp
 	}
-	for _, subnode := range comp.Attributes {
-		if match := subnode.FindDescendant(pred); match != nil {
+	for _, key := range slices.Sorted(maps.Keys(comp.Attributes)) {
+		if match := comp.Attributes[key].FindDescendant(pred); match != nil {
 			return match
 		}
 	}
@@ -111,8 +112,8 @@ func (comp *BloksTreeComponent) FindDescendants(pred func(*BloksTreeComponent) b
 		return []*BloksTreeComponent{comp}
 	}
 	matches := []*BloksTreeComponent{}
-	for _, subnode := range comp.Attributes {
-		matches = append(matches, subnode.FindDescendants(pred)...)
+	for _, key := range slices.Sorted(maps.Keys(comp.Attributes)) {
+		matches = append(matches, comp.Attributes[key].FindDescendants(pred)...)
 	}
 	return matches
 }
@@ -341,6 +342,7 @@ type BrowserConfig struct {
 	EncryptPassword  func(context.Context, string) (string, error)
 	MakeBloksRequest func(context.Context, *BloksDoc, string, BloksParamsInner, string, string) (*BloksBundle, error)
 	FetchAsset       func(ctx context.Context, url string) ([]byte, string, error)
+	AttestationKey   *ecdsa.PrivateKey
 }
 
 type Browser struct {
@@ -369,6 +371,7 @@ type Browser struct {
 	DialogPreviousState BrowserState
 
 	PasswordResetRequested bool
+	SubmittedPassword      string
 
 	LastError           l10n.Message
 	PageTransitionCount uint64
@@ -390,6 +393,26 @@ var instagramLoginSafeDiagnosticPattern = regexp.MustCompile(
 	`(?i)(unimplemented function|unexpected new screen|can't handle new screen)\s+([a-z0-9_.-]+)`,
 )
 
+func isInvalidCredentialsError(err error) bool {
+	message := err.Error()
+	return strings.Contains(message, "Invalid username or password") ||
+		strings.Contains(message, "The password you entered is incorrect")
+}
+
+func IsUnsupportedFlowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return instagramLoginSafeDiagnosticPattern.MatchString(message) ||
+		strings.Contains(message, "(unimplemented_function ") ||
+		strings.Contains(message, "(unexpected_screen ")
+}
+
+func IsRateLimitError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "We limit how often you can")
+}
+
 func instagramLoginSubmissionErrorDiagnostic(err error) (kind, detail string) {
 	if err == nil {
 		return "none", ""
@@ -400,7 +423,7 @@ func instagramLoginSubmissionErrorDiagnostic(err error) (kind, detail string) {
 	}
 	message := err.Error()
 	switch {
-	case strings.Contains(message, "Invalid username or password"):
+	case isInvalidCredentialsError(err):
 		return "invalid_credentials", ""
 	case strings.Contains(message, "isn’t connected to an account") ||
 		strings.Contains(message, "isn't connected to an account"):
@@ -712,9 +735,13 @@ func NewBrowser(cfg *BrowserConfig) (*Browser, error) {
 		Config:  cfg,
 		profile: profile,
 	}
-	attestationKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("generate attestation key: %w", err)
+	attestationKey := cfg.AttestationKey
+	if attestationKey == nil {
+		var err error
+		attestationKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("generate attestation key: %w", err)
+		}
 	}
 	attestationPublicKey, err := x509.MarshalPKIXPublicKey(&attestationKey.PublicKey)
 	if err != nil {
@@ -722,8 +749,8 @@ func NewBrowser(cfg *BrowserConfig) (*Browser, error) {
 	}
 	attestationKeyHash := sha256.Sum256(attestationPublicKey)
 	b.Bridge = &InterpBridge{
-		DeviceID:       strings.ToUpper(uuid.New().String()),
-		FamilyDeviceID: strings.ToUpper(uuid.New().String()),
+		DeviceID:       FormatDeviceID(cfg.Platform, uuid.New()),
+		FamilyDeviceID: FormatDeviceID(cfg.Platform, uuid.New()),
 		// Note: machine_id is set to an empty string the first time the user ever logs in
 		// to any account on a given physical device. After a successful login, the login
 		// response payload contains a new machine_id that is stored in shady locations that
@@ -1046,6 +1073,18 @@ func NewBrowser(cfg *BrowserConfig) (*Browser, error) {
 					return nil
 				}
 				b.LastError = l10n.Unlocalized(strings.TrimSuffix(msg, "."))
+			case "BLOKS_AUTH_PLATFORM_LOGIN_WITH_THIRD_PARTY:error_message":
+				if b.State != StateOAuthPage {
+					break
+				}
+				msg, ok := value.Value().(string)
+				if !ok {
+					return fmt.Errorf("non-string third-party login error: %T", value.Value())
+				}
+				if msg == "" {
+					return nil
+				}
+				b.LastError = l10n.Unlocalized(strings.TrimSuffix(msg, "."))
 			}
 			return nil
 		},
@@ -1062,7 +1101,7 @@ var mfaPickerMethods = map[string]bool{
 	"Text message":                   true,
 	"Backup code":                    true,
 	"WhatsApp":                       true,
-	"Verify with Google":             false,
+	"Verify with Google":             true,
 }
 
 // caa.ar.initiate_view renders the same picker with its own labels, and puts a
@@ -1079,10 +1118,6 @@ var initiateViewMethods = map[string]string{
 // canonical name, the names in display order, and how many recognised but
 // unsupported methods were skipped.
 func (bb *BloksBundle) FindMFAMethods(log *zerolog.Logger) (map[string]*BloksTreeComponent, []string, int) {
-	if bb.hasSessionExpiredWarning() {
-		log.Error().Msg("Got session expired warning on MFA screen")
-	}
-
 	foundMethods := map[string]*BloksTreeComponent{}
 	methodNames := []string{}
 	numIgnored := 0
@@ -1134,15 +1169,6 @@ func (bb *BloksBundle) FindMFAMethods(log *zerolog.Logger) (map[string]*BloksTre
 		methodNames = append(methodNames, method)
 	}
 	return foundMethods, methodNames, numIgnored
-}
-
-func (bb *BloksBundle) hasSessionExpiredWarning() bool {
-	return bb.FindDescendant(func(comp *BloksTreeComponent) bool {
-		if comp.ComponentID != "bk.data.TextSpan" {
-			return false
-		}
-		return strings.HasPrefix(comp.GetAttribute("text"), "Your session expired")
-	}) != nil
 }
 
 func (b *Browser) getCodeInstructions() string {
@@ -1389,6 +1415,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 		// Set up in case we don't navigate to a new page successfully
 		delete(userInput, "username")
 		delete(userInput, "password")
+		b.SubmittedPassword = password
 		b.LastError = b.profile.loginRejected
 
 		err = b.CurrentPage.
@@ -1414,7 +1441,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 			b.profile.logCredentialSubmissionError(log, err, errorKind, safeDetail)
 			if b.profile.isCheckpointRejection(err) {
 				b.LastError = b.profile.loginRejected
-			} else if strings.Contains(err.Error(), "Invalid username or password") {
+			} else if isInvalidCredentialsError(err) {
 				b.LastError = msgErrInvalidCredentials.Message()
 			} else if strings.Contains(err.Error(), "isn’t connected to an account") || strings.Contains(err.Error(), "isn't connected to an account") {
 				// Note matching both unicode + ASCII apostrophe - unicode appears to be what Meta uses
@@ -1535,6 +1562,10 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 
 	case StatePasswordFormPage:
 		password := userInput["password"]
+		if password == "" && b.PreviousPageState == StateSuggestedAccountPage {
+			password = b.SubmittedPassword
+		}
+		b.SubmittedPassword = ""
 		if password == "" {
 			step = &bridgev2.LoginStep{
 				Type:         bridgev2.LoginStepTypeUserInput,
@@ -1564,7 +1595,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 			FindContainingButton().
 			TapButton(ctx, b.CurrentPage.Interpreter)
 		if err != nil {
-			if strings.Contains(err.Error(), "Invalid username or password") {
+			if isInvalidCredentialsError(err) {
 				b.LastError = msgErrIncorrectPassword.Message()
 			} else {
 				return nil, fmt.Errorf("tapping password form log in button: %w", err)
@@ -1648,6 +1679,8 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 			}
 			if strings.Contains(err.Error(), "Please re-enter") {
 				// retry
+			} else if isInvalidCredentialsError(err) {
+				return nil, b.uninformativeLoginError("otp submit invalid username/password")
 			} else if strings.Contains(err.Error(), "An unexpected error occurred") {
 				return nil, b.uninformativeLoginError("otp submit unexpected error")
 			} else {
@@ -1854,7 +1887,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 			// happens even if you gave the correct password. If you actually gave a
 			// wrong password, it would have errored out at the password step, if we get
 			// the same error here, it means the Zuck says no.
-			if strings.Contains(err.Error(), "Invalid username or password") {
+			if isInvalidCredentialsError(err) {
 				return nil, b.uninformativeLoginError("captcha submit invalid username/password")
 			}
 			// Another kind of lie that we can get from Facebook.
@@ -1867,7 +1900,8 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 	case StateReCaptchaPage:
 		webview := b.CurrentPage.FindDescendantIncludingEmbedded(FilterByComponent("webview", "iosWebview"))
 		if webview == nil {
-			return nil, fmt.Errorf("can't find reCAPTCHA webview")
+			log.Warn().Msg("Can't find reCAPTCHA webview")
+			return nil, b.profile.errors.ReCaptcha
 		}
 		token := userInput["recaptcha_token"]
 		if token == "" {
@@ -1932,9 +1966,6 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 		}
 
 	case StateChooseMFAPage:
-		if b.profile.hasExpiredMFAPicker(b.CurrentPage) {
-			return nil, loginerrors.SessionExpired
-		}
 		foundMethods, methodNames, numIgnored := b.profile.findMFAMethods(b.CurrentPage, log)
 		b.MFACanGoBack = false
 
@@ -1948,14 +1979,16 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 		}
 
 		chosenMethod := userInput["mfatype"]
-		if chosenMethod == "" && len(foundMethods) == 1 {
+		if chosenMethod == "" && len(foundMethods) == 1 && b.LastError.IsZero() {
 			chosenMethod = methodNames[0]
 		}
 		if chosenMethod == "" {
 			step = &bridgev2.LoginStep{
-				Type:         bridgev2.LoginStepTypeUserInput,
-				StepID:       b.stepID("mfa_type"),
-				Instructions: msgStepMFATypeInstructions.Message(),
+				Type:   bridgev2.LoginStepTypeUserInput,
+				StepID: b.stepID("mfa_type"),
+				Instructions: b.stepInstructions("", instructionTemplates{
+					msgStepMFATypeInstructions, msgStepMFATypeErrorInstructions,
+				}),
 				UserInputParams: &bridgev2.LoginUserInputParams{
 					Fields: []bridgev2.LoginInputDataField{
 						{
@@ -1972,6 +2005,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 		if foundMethods[chosenMethod] == nil {
 			return nil, b.profile.invalidMFAMethodError(chosenMethod)
 		}
+		delete(userInput, "mfatype")
 
 		err := foundMethods[chosenMethod].
 			FindContainingButton().
@@ -1988,8 +2022,12 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 			FindDescendant(FilterByAttribute("bk.data.TextSpan", "text", "Continue")).
 			FindContainingButton().
 			TapButton(ctx, b.CurrentPage.Interpreter)
-		if err != nil {
+		var checkpointErr CheckpointError
+		if err != nil && (errors.As(err, &checkpointErr) || !strings.HasSuffix(err.Error(), ": Please try again.")) {
 			return nil, fmt.Errorf("tapping continue button: %w", err)
+		}
+		if b.PageTransitionCount == prevPageTransitionCount {
+			b.LastError = msgErrMFAMethodRejected.Render(l10n.Params{"service": b.profile.serviceName})
 		}
 
 	case StateTOTPPage:
@@ -2127,6 +2165,9 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 		}
 
 	case StateOAuthPage:
+		if b.profile.isInstagram {
+			return nil, b.profile.errors.MandatoryOAuth
+		}
 		oauthButton := b.CurrentPage.
 			FindDescendant(FilterByAttribute("bk.data.TextSpan", "text", "Verify with Google")).
 			FindContainingButton()
@@ -2134,13 +2175,37 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 			return nil, fmt.Errorf("couldn't find verify with Google button")
 		}
 
-		oauthRedirectURL := userInput["oauth_token"]
+		oauthRedirectURL := strings.TrimSpace(userInput["oauth_token"])
+		delete(userInput, "oauth_token")
 		if oauthRedirectURL != "" {
-			delete(userInput, "oauth_token")
-			zerolog.Ctx(ctx).Debug().
-				Str("oauth_redirect_url", oauthRedirectURL).
-				Msg("Google OAuth reached the Meta redirect URL")
-			return nil, fmt.Errorf("google sign-in not yet fully implemented")
+			parsed, err := url.Parse(oauthRedirectURL)
+			if err != nil {
+				return nil, fmt.Errorf("google sign-in returned an invalid redirect URL")
+			}
+			query := parsed.Query()
+			contextData := query.Get("context_data")
+			if parsed.Scheme != "fb" || !strings.EqualFold(parsed.Host, "auth-platform-continue") || contextData == "" {
+				oauthErr := query.Get("error")
+				if oauthErr == "" && parsed.Fragment != "" {
+					if frag, fragErr := url.ParseQuery(parsed.Fragment); fragErr == nil {
+						oauthErr = frag.Get("error")
+					}
+				}
+				if oauthErr != "" {
+					if oauthErr == "access_denied" {
+						b.LastError = msgErrGoogleVerificationCancelled.Message()
+					} else {
+						b.LastError = msgErrGoogleVerificationFailed.Message()
+					}
+					break
+				}
+				return nil, fmt.Errorf("google sign-in did not return continuation data")
+			}
+			b.LastError = msgErrGoogleVerificationFailed.Message()
+			if err = b.continueThirdPartyOAuth(ctx, contextData); err != nil {
+				return nil, fmt.Errorf("continuing Google verification: %w", err)
+			}
+			break
 		}
 
 		b.DisplayedURL = ""
@@ -2154,29 +2219,37 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 		}
 
 		step = &bridgev2.LoginStep{
-			Type:         bridgev2.LoginStepTypeCookies,
-			StepID:       "fi.mau.meta.messengerlite.google_oauth",
-			Instructions: msgStepGoogleOAuthInstructions.Message(),
+			Type:   bridgev2.LoginStepTypeCookies,
+			StepID: "fi.mau.meta.messengerlite.google_oauth",
+			Instructions: b.stepInstructions("", instructionTemplates{
+				msgStepGoogleOAuthInstructions, msgStepGoogleOAuthErrorInstructions,
+			}),
 			CookiesParams: &bridgev2.LoginCookiesParams{
 				URL: b.DisplayedURL,
 				Fields: []bridgev2.LoginCookieField{{
 					ID:       "oauth_token",
 					Required: true,
-					Sources:  []bridgev2.LoginCookieFieldSource{{Type: bridgev2.LoginCookieTypeSpecial, Name: "oauth_token"}},
+					Sources: []bridgev2.LoginCookieFieldSource{
+						{
+							Type:            bridgev2.LoginCookieTypeRedirectURL,
+							RequestURLRegex: `^fb://auth-platform-continue/`,
+						},
+						{
+							Type: bridgev2.LoginCookieTypeSpecial,
+							Name: "oauth_token",
+						},
+					},
 				}},
-				ExtractJS: `new Promise((resolve, reject) => {
+				ExtractJS: `new Promise((resolve) => {
 					const url = new URL(window.location.href);
 					const isMetaHost = ["m.facebook.com", "www.facebook.com", "web.facebook.com"].includes(url.hostname);
 					if (!isMetaHost || url.pathname !== "/oauth2/redirect/") {
 						return;
 					}
 					const fragment = new URLSearchParams(url.hash.slice(1));
-					const error = url.searchParams.get("error") || fragment.get("error");
-					if (error) {
-						reject(new Error("Google OAuth failed: " + error));
-						return;
+					if (url.searchParams.get("error") || fragment.get("error")) {
+						resolve({oauth_token: window.location.href});
 					}
-					resolve({oauth_token: window.location.href});
 				})`,
 			},
 		}
@@ -2223,7 +2296,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string) 
 				//
 				// Warning: I haven't tested the "return to previous screen" logic.
 				log.Debug().Err(err).Msg("Got error from no-op captcha on_mount script")
-				if strings.Contains(err.Error(), "Invalid username or password") && b.PreviousState == StateEmailPasswordPage {
+				if isInvalidCredentialsError(err) && b.PreviousState == StateEmailPasswordPage {
 					log.Debug().Str("cur_state", string(b.State)).Str("prev_state", string(b.PreviousState)).Msg("Returning to previous Bloks screen")
 					b.State = StateEmailPasswordPage
 					b.CurrentPage = b.PreviousPage
@@ -2516,7 +2589,7 @@ func (b *Browser) CancelLoginStep(ctx context.Context) error {
 	}
 	switch b.State {
 	case StateCodeEntryPage, StateAuthenticationCodePage, StateBackupCodePage, StateTOTPPage,
-		StateSMSPageAfterSend, StateWhatsAppPageAfterSend, StateAFADPageWaiting:
+		StateSMSPageAfterSend, StateWhatsAppPageAfterSend, StateAFADPageWaiting, StateOAuthPage:
 	default:
 		return fmt.Errorf("current login step cannot be cancelled")
 	}
@@ -2895,4 +2968,61 @@ func classifyMFAMethod(label string) (isMethod, supported bool) {
 	default:
 		return false, false
 	}
+}
+
+func (b *Browser) globalConsistencyString(key string) string {
+	if b.CurrentPage == nil || b.CurrentPage.Interpreter == nil {
+		return ""
+	}
+	interp := b.CurrentPage.Interpreter
+	for _, vars := range []map[BloksVariableID]*BloksScriptLiteral{interp.GlobalVars, interp.LocalVars} {
+		if val := vars[BloksVariableID(key)]; val != nil {
+			if str, ok := val.Value().(string); ok {
+				return str
+			}
+		}
+	}
+	for _, page := range []*BloksBundle{b.CurrentPage, b.PreviousPage} {
+		if page == nil {
+			continue
+		}
+		for _, item := range page.Layout.Payload.Variables {
+			if item.Info.Name != key {
+				continue
+			}
+			for _, vars := range []map[BloksVariableID]*BloksScriptLiteral{interp.GlobalVars, interp.LocalVars} {
+				if val := vars[BloksVariableID(item.ID)]; val != nil {
+					if str, ok := val.Value().(string); ok {
+						return str
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (b *Browser) continueThirdPartyOAuth(ctx context.Context, contextData string) error {
+	payload, err := json.Marshal(map[string]any{
+		"server_params": map[string]any{
+			"device_id": b.Bridge.DeviceID,
+		},
+		"client_input_params": map[string]any{
+			"context_data": contextData,
+			"aac":          b.globalConsistencyString("CAA_ACCOUNT_ACCESS_CONTEXT:aac"),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("marshaling continue_async params: %w", err)
+	}
+	action, err := b.Bridge.DoActionRPC(
+		ctx,
+		"com.bloks.www.ap.two_step_verification.continue_async",
+		map[string]string{"params": string(payload)},
+	)
+	if err != nil {
+		return err
+	}
+	_, err = b.CurrentPage.Interpreter.Evaluate(ctx, action)
+	return err
 }

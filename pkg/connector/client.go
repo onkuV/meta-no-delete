@@ -90,7 +90,10 @@ type MetaClient struct {
 
 	pollQueries sync.Map
 
-	requestedThreads *exsync.Set[int64]
+	requestedThreads    *exsync.Set[int64]
+	requestedHybridKeys *exsync.Set[int64]
+
+	historyUploads historyUploadQueue
 }
 
 func (m *MetaConnector) getMessagixConfig() *messagix.Config {
@@ -113,10 +116,11 @@ func (m *MetaConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserL
 		LoginMeta: loginMetadata,
 		UserLogin: login,
 
-		parsedTablesWake:   make(chan struct{}, 1),
-		backfillCollectors: make(map[int64]*BackfillCollector),
-		historyReadStates:  exsync.NewMap[int64, historyReadState](),
-		requestedThreads:   exsync.NewSet[int64](),
+		parsedTablesWake:    make(chan struct{}, 1),
+		backfillCollectors:  make(map[int64]*BackfillCollector),
+		historyReadStates:   exsync.NewMap[int64, historyReadState](),
+		requestedThreads:    exsync.NewSet[int64](),
+		requestedHybridKeys: exsync.NewSet[int64](),
 
 		connectBackgroundWAOfflineSync: exsync.NewEvent(),
 
@@ -143,6 +147,9 @@ func (m *MetaClient) ensureMessagixClient() {
 		)
 		m.Client.SetEventHandler(m.handleMetaEvent)
 		m.Client.MessengerLite.SetNativeSession(m.LoginMeta.NativeSession)
+		if m.Main.Config.ProxyOther && m.Main.Bridge.Config.Proxy.IsConfigured() {
+			m.Client.GetHTTP().GetNewProxy = m.Main.Bridge.GetProxy
+		}
 	}
 }
 
@@ -156,7 +163,6 @@ func (m *MetaClient) Connect(ctx context.Context) {
 }
 
 func (m *MetaClient) connect(ctx context.Context) {
-	m.historyReadStates.Clear()
 	if m.metaState.StateEvent == "" && m.waState.StateEvent == "" {
 		// Ensure both states start at CONNECTING now
 		m.metaState.StateEvent = status.StateConnecting
@@ -227,15 +233,12 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 	} else {
 		zerolog.Ctx(ctx).Debug().Msg("No saved reconnection state")
 	}
-	if m.Main.Config.ProxyOther && m.Main.Bridge.Config.Proxy.IsConfigured() {
-		cli.GetHTTP().GetNewProxy = m.Main.Bridge.GetProxy
-		if !cli.GetHTTP().UpdateProxy(ctx, "connect") {
-			m.UserLogin.BridgeState.Send(status.BridgeState{
-				StateEvent: status.StateUnknownError,
-				Error:      MetaProxyUpdateFail,
-			})
-			return
-		}
+	if !cli.GetHTTP().UpdateProxy(ctx, "connect") {
+		m.UserLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateUnknownError,
+			Error:      MetaProxyUpdateFail,
+		})
+		return
 	}
 	m.initialTableHandled.Store(false)
 	m.permanentErrored.Store(false)
@@ -557,6 +560,18 @@ func (m *MetaClient) connectE2EE() error {
 			return fmt.Errorf("failed to register e2ee device: %w", err)
 		}
 		m.LoginMeta.WADeviceID = m.WADevice.ID.Device
+		staleDevice, err := m.Main.DeviceStore.GetDevice(ctx, *m.WADevice.ID)
+		if err != nil {
+			return fmt.Errorf("failed to check for existing whatsmeow device: %w", err)
+		} else if staleDevice != nil {
+			log.Warn().
+				Stringer("jid", m.WADevice.ID).
+				Msg("Meta reissued an existing device ID, deleting old device keys from store")
+			err = m.Main.DeviceStore.DeleteDevice(ctx, staleDevice)
+			if err != nil {
+				return fmt.Errorf("failed to delete old whatsmeow device: %w", err)
+			}
+		}
 		err = m.WADevice.Save(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to save whatsmeow device store: %w", err)
@@ -662,6 +677,7 @@ func (m *MetaClient) disconnect(dumpState bool) (state json.RawMessage) {
 	if stopE2EEReconnect := m.stopE2EEReconnect.Swap(nil); stopE2EEReconnect != nil {
 		(*stopE2EEReconnect)()
 	}
+	m.historyUploads.Stop()
 	m.e2eeReconnectAttempts.Store(0)
 	m.e2eeLogoutRetried.Store(false)
 	return
@@ -676,7 +692,39 @@ func (m *MetaClient) IsThisUser(ctx context.Context, userID networkid.UserID) bo
 }
 
 func (m *MetaClient) LogoutRemote(ctx context.Context) {
+	cli := m.Client
+	if cli == nil && m.LoginMeta.Platform != types.Instagram {
+		m.ensureMessagixClient()
+		if cli = m.Client; !cli.GetHTTP().UpdateProxy(ctx, "logout") {
+			cli = nil
+		}
+	}
+	if ecli := m.E2EEClient; ecli != nil && ecli.IsConnected() {
+		ecli.RemoveEventHandlers()
+		if err := ecli.Logout(ctx); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to remove encrypted chat device")
+		}
+	}
 	m.disconnect(false)
+	if cli != nil {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		switch {
+		case m.LoginMeta.NativeSession != nil:
+			if token := m.LoginMeta.NativePushToken; token != "" {
+				if err := cli.Facebook.UnregisterNativePushNotifications(ctx, m.LoginMeta.NativeSession, token); err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to unregister native push")
+				}
+			}
+			if err := cli.MessengerLite.Logout(ctx); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to log out of Messenger app session")
+			}
+		case m.LoginMeta.Platform == types.Messenger:
+			if err := cli.Facebook.Logout(ctx); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to log out of Messenger web session")
+			}
+		}
+	}
 	if dev := m.WADevice; dev != nil {
 		err := dev.Delete(ctx)
 		if err != nil {
