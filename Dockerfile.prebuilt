@@ -1,0 +1,20 @@
+# Runtime-only image for binaries compiled outside Docker (see
+# .github/workflows/docker-publish.yml). The build context is a directory
+# containing the binary and docker-run.sh, so no Go toolchain runs here.
+FROM alpine:3.24
+
+ENV UID=1337 \
+    GID=1337
+
+RUN apk add --no-cache ffmpeg su-exec ca-certificates olm bash jq yq-go curl
+
+# docker-run.sh always invokes /usr/bin/mautrix-meta, so every variant is
+# installed under that name. ALIAS adds the variant's real name as a symlink.
+ARG EXECUTABLE=mautrix-meta
+ARG ALIAS=
+COPY $EXECUTABLE /usr/bin/mautrix-meta
+RUN if [ -n "$ALIAS" ]; then ln -s /usr/bin/mautrix-meta "/usr/bin/$ALIAS"; fi
+COPY docker-run.sh /docker-run.sh
+VOLUME /data
+
+CMD ["/docker-run.sh"]

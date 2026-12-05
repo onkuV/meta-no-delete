@@ -4,3 +4,7 @@ start
 config.yaml
 registration.yaml
 *.db
+*.log
+.idea
+.cache
+dist

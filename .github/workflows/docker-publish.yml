@@ -13,13 +13,139 @@ concurrency:
   group: docker-publish-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Go toolchain + C deps run inside this image so the binaries link against
+  # musl/olm exactly like the alpine runtime image expects.
+  BUILDER_IMAGE: golang:1-alpine3.24
+
 jobs:
-  build-and-push:
-    runs-on: ubuntu-latest
+  # Compile both bridges natively on each architecture (no QEMU), then wrap
+  # each binary in a runtime-only image pushed by digest.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    name: build (${{ matrix.arch }})
     permissions:
       contents: read
       packages: write
-      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set image name
+        # GHCR needs a lowercase repository name; repository_owner may not be.
+        run: echo "IMAGE=ghcr.io/${OWNER,,}/matrix-meta-nodelete" >> "$GITHUB_ENV"
+        env:
+          OWNER: ${{ github.repository_owner }}
+
+      - name: Restore Go caches
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: go-${{ matrix.arch }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-${{ matrix.arch }}-${{ hashFiles('go.sum') }}-
+            go-${{ matrix.arch }}-
+
+      - name: Build binaries
+        run: |
+          mkdir -p .cache/mod .cache/build dist
+          docker run --rm \
+            -v "$PWD:/build" -w /build \
+            -e GOMODCACHE=/build/.cache/mod \
+            -e GOCACHE=/build/.cache/build \
+            -e CI=true \
+            -e CI_COMMIT_SHA="$GITHUB_SHA" \
+            -e CI_COMMIT_TAG="$COMMIT_TAG" \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            "$BUILDER_IMAGE" sh -euc '
+              apk add --no-cache git build-base olm-dev >/dev/null
+              # The checkout is owned by the runner user, not root.
+              git config --global --add safe.directory /build
+              ./build-fb.sh -o dist/mautrix-meta
+              ./build-ig.sh -o dist/mautrix-instagram
+              chown -R "$HOST_UID:$HOST_GID" .cache dist
+            '
+          cp docker-run.sh dist/
+          ls -l dist
+        env:
+          COMMIT_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Build and push Messenger image
+        id: fb
+        uses: docker/build-push-action@v6
+        with:
+          context: dist
+          file: Dockerfile.prebuilt
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            EXECUTABLE=mautrix-meta
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+          cache-to: type=gha,scope=runtime-${{ matrix.arch }},mode=max
+
+      - name: Build and push Instagram image
+        id: ig
+        uses: docker/build-push-action@v6
+        with:
+          context: dist
+          file: Dockerfile.prebuilt
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            EXECUTABLE=mautrix-instagram
+            ALIAS=mautrix-instagram
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+
+      - name: Export digests
+        run: |
+          mkdir -p digests/fb digests/ig
+          touch "digests/fb/${FB_DIGEST#sha256:}" "digests/ig/${IG_DIGEST#sha256:}"
+        env:
+          FB_DIGEST: ${{ steps.fb.outputs.digest }}
+          IG_DIGEST: ${{ steps.ig.outputs.digest }}
+
+      - name: Upload digests
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+          if-no-files-found: error
+
+  # Combine the per-arch digests into multi-arch tags for each variant.
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
 
     strategy:
       fail-fast: false
@@ -27,21 +153,25 @@ jobs:
         include:
           # Messenger bridge (mautrix-meta), published without a tag prefix.
           - variant: fb
-            dockerfile: Dockerfile
             prefix: ''
           # Instagram bridge (mautrix-instagram), published as ig-latest, ig-main, ...
           - variant: ig
-            dockerfile: Dockerfile.ig
             prefix: 'ig-'
 
-    name: build-and-push (${{ matrix.variant }})
+    name: merge (${{ matrix.variant }})
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${OWNER,,}/matrix-meta-nodelete" >> "$GITHUB_ENV"
+        env:
+          OWNER: ${{ github.repository_owner }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: digests
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -57,8 +187,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: |
-            ghcr.io/${{ github.repository_owner }}/matrix-meta-nodelete
+          images: ${{ env.IMAGE }}
           tags: |
             type=ref,event=branch
             type=ref,event=tag
@@ -68,12 +197,12 @@ jobs:
           flavor: |
             prefix=${{ matrix.prefix }},onlatest=true
 
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          file: ${{ matrix.dockerfile }}
+      - name: Create manifest list and push
+        working-directory: digests/${{ matrix.variant }}
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Inspect image
+        run: docker buildx imagetools inspect "$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
