@@ -69,6 +69,7 @@ type Interpreter struct {
 
 	Scripts      map[BloksScriptID]*BloksLambda
 	Payloads     map[BloksPayloadID]*BloksBundleRef
+	Values       map[BloksValueID]*BloksScriptNode
 	LocalVars    map[BloksVariableID]*BloksScriptLiteral
 	GlobalVars   map[BloksVariableID]*BloksScriptLiteral
 	SessionStore map[string]*BloksScriptLiteral
@@ -78,12 +79,14 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 	p := b.Layout.Payload
 	scripts := map[BloksScriptID]*BloksLambda{}
 	payloads := map[BloksPayloadID]*BloksBundleRef{}
+	values := map[BloksValueID]*BloksScriptNode{}
 	globals := map[BloksVariableID]*BloksScriptLiteral{}
 	locals := map[BloksVariableID]*BloksScriptLiteral{}
 	sessionStore := map[string]*BloksScriptLiteral{}
 	if old != nil {
 		maps.Copy(scripts, old.Scripts)
 		maps.Copy(payloads, old.Payloads)
+		maps.Copy(values, old.Values)
 		maps.Copy(globals, old.GlobalVars)
 		maps.Copy(locals, old.LocalVars)
 		maps.Copy(sessionStore, old.SessionStore)
@@ -97,6 +100,9 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 		payloads[payload.ID] = &BloksBundleRef{
 			Bundle: &payload.Contents,
 		}
+	}
+	for _, val := range p.Values {
+		values[val.ID] = &val.Expression.AST
 	}
 	for _, item := range p.Variables {
 		// Deal with the dynamic variables later
@@ -126,6 +132,7 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 
 		Scripts:      scripts,
 		Payloads:     payloads,
+		Values:       values,
 		GlobalVars:   globals,
 		LocalVars:    locals,
 		SessionStore: sessionStore,
@@ -265,6 +272,7 @@ func (interp *Interpreter) MergeActionBundle(ctx context.Context, b *BloksBundle
 	}
 	interp.Scripts = newInterp.Scripts
 	interp.Payloads = newInterp.Payloads
+	interp.Values = newInterp.Values
 	interp.LocalVars = newInterp.LocalVars
 	interp.GlobalVars = newInterp.GlobalVars
 	return nil
@@ -905,6 +913,16 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return nil, fmt.Errorf("no such script %q", name)
 		}
 		return BloksLiteralOf(script), nil
+	case "bk.action.bloks.GetValue":
+		name, err := evalAs[string](ctx, i, &call.Args[0], "getvalue")
+		if err != nil {
+			return nil, err
+		}
+		value := i.Values[BloksValueID(name)]
+		if value == nil {
+			return nil, fmt.Errorf("no such value %q", name)
+		}
+		return i.Evaluate(context.WithValue(ctx, interpCtxArgs, make([]*BloksScriptLiteral, maxInterpArgs)), value)
 	case "bk.action.bloks.WriteLocalState":
 		varname, err := evalAs[string](ctx, i, &call.Args[0], "writelocalstate")
 		if err != nil {
@@ -1206,6 +1224,37 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			}
 			if include.IsTruthy() {
 				results = append(results, item)
+			}
+		}
+		return BloksLiteralOf(results), nil
+	case "bk.action.map.Filter":
+		dict, err := evalAs[map[string]*BloksScriptLiteral](ctx, i, &call.Args[0], "map.filter")
+		if err != nil {
+			return nil, err
+		}
+		callback, err := evalAs[*BloksLambda](ctx, i, &call.Args[1], "map.filter")
+		if err != nil {
+			return nil, err
+		}
+		results := map[string]*BloksScriptLiteral{}
+		for _, key := range slices.Sorted(maps.Keys(dict)) {
+			include, err := i.Evaluate(ctx, &BloksScriptNode{
+				Content: &BloksScriptFuncall{
+					Function: "bk.action.core.Apply",
+					Args: []BloksScriptNode{{
+						Content: BloksLiteralOf(callback),
+					}, {
+						Content: BloksLiteralOf(key),
+					}, {
+						Content: dict[key],
+					}},
+				},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("filter key %s: %w", key, err)
+			}
+			if include.IsTruthy() {
+				results[key] = dict[key]
 			}
 		}
 		return BloksLiteralOf(results), nil
@@ -1935,7 +1984,9 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		"bk.action.text_input.ClearText",
 		"bk.action.caa.reg.SaveCachedInfo",
 		"bk.action.textinput.SetTextV2",
-		"bk.action.caa.reg.SaveMachineID":
+		"bk.action.caa.reg.SaveMachineID",
+		"bk.action.caa.reg.ClearWACode",
+		"bk.action.caa.PerformAttestation":
 		return BloksNothing, nil
 	}
 	return nil, fmt.Errorf("unimplemented function %s (%d args)", call.Function, len(call.Args))

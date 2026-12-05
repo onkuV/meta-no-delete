@@ -109,7 +109,7 @@ func (c *Client) getStreamControllerSocketOptions() dgw.SocketOptions {
 		AppID:          c.configs.BrowserConfigTable.DGWWebConfig.AppID,
 		UserID:         c.configs.BrowserConfigTable.PolarisViewer.ID,
 		DeviceID:       c.configs.BrowserConfigTable.IGDMqttWebDeviceID.ClientID,
-		OnConnect: func(ctx context.Context, fatalError func(error)) error {
+		OnConnect: func(ctx context.Context, s *dgw.Socket, fatalError func(error)) error {
 			// Note: the official web app subscribes to multiple streams like presence and other realtime events,
 			// but we only support typing for now
 			params, err := json.Marshal(&typingSubscribeParameters{
@@ -123,7 +123,10 @@ func (c *Client) getStreamControllerSocketOptions() dgw.SocketOptions {
 			if err != nil {
 				return fmt.Errorf("failed to marshal typing subscribe parameters: %w", err)
 			}
-			stream, err := c.streamControllerSocket.Load().EstablishStream(ctx, dgw.StreamInit{
+			if expectedSocket := c.streamControllerSocket.Load(); s != expectedSocket {
+				return fmt.Errorf("socket changed during stream init, expected %p, got %p", expectedSocket, s)
+			}
+			stream, err := s.EstablishStream(ctx, dgw.StreamInit{
 				Parameters:   params,
 				FrameHandler: c.handleStreamControllerFrame,
 				OnClose: func() {
@@ -178,10 +181,27 @@ func (c *Client) handleStreamControllerFrame(ctx context.Context, frame []byte) 
 	if payload.Response == nil {
 		return nil
 	}
+	var terminated bool
 	for _, delta := range payload.Response.Delta {
 		if delta.GetFlowStatus() == requeststream.FlowStatus_Started {
 			zerolog.Ctx(ctx).Debug().Msg("Successfully connected to stream controller for typing notifications")
 			c.streamControllerConnected.Store(true)
+		}
+		if term := delta.GetTermination(); term != nil {
+			terminated = true
+			evt := zerolog.Ctx(ctx).Warn().
+				Stringer("termination_reason", term.GetReason()).
+				Int64("termination_reason_code", int64(term.GetReason())).
+				Str("termination_message", term.GetMessage()).
+				Bool("was_connected", c.streamControllerConnected.Load())
+			if term.IsSetRetryDelayMs() {
+				evt = evt.Int64("retry_delay_ms", term.GetRetryDelayMs())
+			}
+			evt.Msg("Stream controller flow terminated")
+		} else if delta.GetFlowStatus() == requeststream.FlowStatus_Stopped && !terminated {
+			zerolog.Ctx(ctx).Warn().
+				Bool("was_connected", c.streamControllerConnected.Load()).
+				Msg("Stream controller flow stopped")
 		}
 		if delta.Data == nil {
 			continue
